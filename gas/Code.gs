@@ -5,7 +5,7 @@
  * ★ 修正したら必ず再デプロイ：
  *   ［デプロイ］→［デプロイを管理］→ 鉛筆 → バージョン「新バージョン」→［デプロイ］
  */
-const SERVER_VERSION = '2.5.0';
+const SERVER_VERSION = '2.6.0';
 const TERMS_VERSION = '2026-11-04';
 const DEFAULT_APP_URL = 'https://kenken6291.github.io/wadachi-log/';
 
@@ -24,6 +24,9 @@ const MAX_POINTS = 8000;
 const MAX_MEDIA = 30;
 const MAX_CONTACTS = 100;
 const MAX_BGM_MB = 20; // ルートのBGMとしてドライブに保存できる曲の大きさ
+// 「ドライブの曲集」に使うフォルダ（スクリプトプロパティ BGM_FOLDER_ID があればそちらを優先）
+//   フォルダは「リンクを知っている全員が閲覧可」にしておく。曲を足す・消すだけで画面に反映（最大5分後）
+const DEFAULT_BGM_FOLDER_ID = '1rSSNzNa5fcI6NDB6XvSuQ-94OKmQQei4';
 const BGM_PRESETS = ['calm', 'fresh', 'drive'];
 
 /* Gemini モデル
@@ -80,7 +83,9 @@ const PUBLIC_ACTIONS = {
   ping: () => ({ serverVersion: SERVER_VERSION, termsVersion: TERMS_VERSION, defaultModel: resolveGeminiModel_('') }),
   login: req => login_(req),
   register: req => register_(req),
-  forgotPassword: req => forgotPassword_(req)
+  forgotPassword: req => forgotPassword_(req),
+  listFolderBgm: () => ({ songs: folderSongs_() }),
+  getFolderBgm: req => getFolderBgm_(req)
 };
 const ACTIONS = {
   me: (req, u) => ({ user: userOut_(u), serverVersion: SERVER_VERSION, termsVersion: TERMS_VERSION, defaultModel: resolveGeminiModel_('') }),
@@ -1195,6 +1200,7 @@ function fetchRemote_(req) {
  *   { type:'preset', v:'calm'|'fresh'|'drive' }
  *   { type:'yt', v:動画ID, list:再生リストID, url, name }
  *   { type:'url', url, name }                  … ネット上の音声ファイル
+ *   { type:'folder', fileId, name }            … ドライブの曲集（BGM_FOLDER_ID のフォルダ）の曲
  *   { type:'drive', fileId, mimeType, name }   … ドライブ（bgm/トリップID フォルダ）に保存した曲
  * ============================================================ */
 function bgmOut_(t) {
@@ -1209,6 +1215,7 @@ function cleanBgm_(b) {
   if (b.type === 'preset') return BGM_PRESETS.indexOf(b.v) >= 0 ? { type: 'preset', v: b.v } : null;
   if (b.type === 'yt') { const v = id(b.v), list = v ? '' : id(b.list); return v || list ? { type: 'yt', v: v, list: list, url: url(b.url), name: name || 'YouTubeの曲' } : null; }
   if (b.type === 'url') { const u = url(b.url); return u ? { type: 'url', url: u, name: name || 'ネットの曲' } : null; }
+  if (b.type === 'folder') { const f = id(b.fileId); return f ? { type: 'folder', fileId: f, name: name || '曲' } : null; }
   if (b.type === 'drive') { const f = /^[\w-]+$/.test(String(b.fileId || '')) ? String(b.fileId) : ''; return f ? { type: 'drive', fileId: f, mimeType: str_(b.mimeType, 80), name: name || '曲' } : null; }
   return null;
 }
@@ -1225,6 +1232,7 @@ function setTripBgm_(req, u) {
   if (req.bgm) {
     b = cleanBgm_(req.bgm);
     if (!b) err_('VALID', 'BGMの指定が正しくありません');
+    if (b.type === 'folder') { const s = folderSong_(b.fileId); if (!s) err_('NOT_FOUND', 'この曲は曲集のフォルダに見つかりません'); b.name = s.name.slice(0, 80); }
     if (b.type === 'drive') { const old = bgmOut_(t); if (!old || old.type !== 'drive' || old.fileId !== b.fileId) err_('VALID', '曲はアップロードしてから設定してください'); }
   }
   writeBgm_(t, b);
@@ -1254,4 +1262,46 @@ function getBgmAudio_(req, u) {
   let blob;
   try { blob = DriveApp.getFileById(b.fileId).getBlob(); } catch (e) { err_('NOT_FOUND', '曲のファイルが見つかりません'); }
   return { mimeType: blob.getContentType() || b.mimeType || 'audio/mpeg', data: Utilities.base64Encode(blob.getBytes()) };
+}
+
+/* ============================================================
+ * ドライブの曲集（決まったフォルダに入れた曲を、だれでもBGMに選べる）
+ *   このフォルダの中の曲だけを返す（ほかのファイルIDを指定されても渡さない）
+ * ============================================================ */
+function folderSongs_(fresh) {
+  const folderId = prop_('BGM_FOLDER_ID') || DEFAULT_BGM_FOLDER_ID;
+  const cache = CacheService.getScriptCache(), key = 'bgmfolder_' + folderId;
+  if (!fresh) { const c = cache.get(key); if (c) return JSON.parse(c); }
+  const songs = [];
+  try {
+    const it = DriveApp.getFolderById(folderId).getFiles();
+    while (it.hasNext()) {
+      const f = it.next(), name = f.getName(), size = f.getSize();
+      if (!/^audio\//.test(f.getMimeType() || '') && !/\.(mp3|m4a|aac|wav|ogg|flac)$/i.test(name)) continue;
+      if (size > MAX_BGM_MB * 1048576) continue;
+      songs.push({ id: f.getId(), name: name.replace(/\.[^.]+$/, ''), size: size });
+    }
+  } catch (e) {
+    console.error('folderSongs_', e);
+    err_('NOT_FOUND', '曲集のフォルダを開けませんでした（フォルダの共有設定を確認してください）');
+  }
+  songs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  try { cache.put(key, JSON.stringify(songs), 300); } catch (e) { /* 曲が多すぎるときは毎回読む */ }
+  return songs;
+}
+function folderSong_(id) {
+  const find = l => l.filter(s => s.id === String(id || ''))[0];
+  return find(folderSongs_()) || find(folderSongs_(true));
+}
+function getFolderBgm_(req) {
+  const s = folderSong_(req.fileId);
+  if (!s) err_('NOT_FOUND', 'この曲は曲集のフォルダに見つかりません');
+  const blob = DriveApp.getFileById(s.id).getBlob();
+  const mime = blob.getContentType() || '';
+  return { mimeType: /^audio\//.test(mime) ? mime : 'audio/mpeg', name: s.name, data: Utilities.base64Encode(blob.getBytes()) };
+}
+/** エディタから実行して、曲集のフォルダが読めるか確認する */
+function testBgmFolder() {
+  const l = folderSongs_(true);
+  console.log(l.length + '曲：\n' + l.map(s => s.name).join('\n'));
 }

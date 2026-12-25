@@ -505,7 +505,7 @@
  * 設定：GASのURLは config.js の WADACHI_CONFIG.GAS_URL で指定します
  *   config.js が読めなかったときだけ、下の DEFAULT_GAS_URL を使います
  * ============================================================ */
-const APP_VERSION = '2.10.0';
+const APP_VERSION = '2.11.0';
 const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbwXbfaUtU6Vf8cwjY0z7GpMz8U5HTz6XqUjTjEQfFGxF01BMjYEMOio0kzrGl2CCbSn_Q/exec';
 const CFG = window.WADACHI_CONFIG || {};
 const GAS_URL = String(CFG.GAS_URL || DEFAULT_GAS_URL).trim();
@@ -901,6 +901,7 @@ function bindProfile() {
 
 /* ---------- 再生中のBGM ----------
  * 音源ファイルは使わず、Web Audio API でその場で曲を生成する（著作権の心配なし・通信なし）。
+ * 「ドライブの曲集」は Googleドライブのフォルダ内の曲を GAS 経由で読み込み、2回目からは端末内のコピーを使う。
  * 「自分の曲…」では端末内の音声ファイルをループ再生する（ファイルはどこにも送らない）。 */
 const BGM_KEY = 'wadachi_bgm', BGM_VOL_KEY = 'wadachi_bgm_vol';
 const BGM_SONGS = {
@@ -911,7 +912,8 @@ const BGM_SONGS = {
 };
 const ACT_EXTRA = {}; // ACT より前に定義する機能のボタン処理
 const BGM = { ctx: null, master: null, noise: null, timer: 0, stopT: 0, song: null, step: 0, next: 0, melIdx: 3, playing: false,
-  audio: null, audioId: '', lib: [], urls: {}, preview: null, previewId: '', prevSel: 'calm', autoTrip: '', driveBlob: {}, ytRec: null };
+  audio: null, audioId: '', lib: [], urls: {}, preview: null, previewId: '', prevSel: 'calm', autoTrip: '', driveBlob: {}, ytRec: null,
+  folder: [], folderErr: '', folderUrl: {}, folderJob: {} };
 const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
 function bgmMode() { return $('#pbBgm') ? $('#pbBgm').value : 'off'; }
 function bgmVol() { return (Number($('#pbVol') ? $('#pbVol').value : 50) || 0) / 100; }
@@ -954,6 +956,136 @@ async function bgmLoadLib() {
   bgmFillSelect();
   ytSyncBox();
 }
+
+/* --- ドライブの曲集（サーバーの BGM_FOLDER_ID のフォルダに入っている曲。だれでも選べる） --- */
+const BGM_FOLDER_KEY = 'wadachi_bgm_folder';
+const SILENT_WAV = 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQgAAACAgICAgICAgA==';
+const bgmShort = (n, m) => (n.length > m ? n.slice(0, m - 1) + '…' : n);
+let bgmCacheP = null;
+/** 読み込んだ曲を端末に残しておく保存場所（登録した曲とは別） */
+function bgmCacheDo(mode, fn) {
+  if (!bgmCacheP) {
+    bgmCacheP = new Promise((res, rej) => {
+      if (!window.indexedDB) { rej(new Error('no indexedDB')); return; }
+      const rq = indexedDB.open('wadachi_bgm_cache', 1);
+      rq.onupgradeneeded = () => rq.result.createObjectStore('files', { keyPath: 'id' });
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error);
+    });
+    bgmCacheP.catch(() => { bgmCacheP = null; });
+  }
+  return bgmCacheP.then(db => new Promise((res, rej) => {
+    const tx = db.transaction('files', mode), rq = fn(tx.objectStore('files'));
+    tx.oncomplete = () => res(rq.result);
+    tx.onerror = tx.onabort = () => rej(tx.error);
+  }));
+}
+async function bgmFolderLoad() {
+  if (!BGM.folder.length) {
+    const c = safeJSON(ls.get(BGM_FOLDER_KEY));
+    if (Array.isArray(c)) { BGM.folder = c; bgmFillSelect(); }
+  }
+  try {
+    const r = await api('listFolderBgm');
+    BGM.folder = r.songs || []; BGM.folderErr = '';
+    ls.set(BGM_FOLDER_KEY, JSON.stringify(BGM.folder));
+    bgmFillSelect();
+    // フォルダから無くなった曲のコピーを端末から消す
+    bgmCacheDo('readonly', st => st.getAllKeys())
+      .then(ks => ks.filter(k => !BGM.folder.some(x => x.id === k)).forEach(k => bgmCacheDo('readwrite', st => st.delete(k)).catch(() => {}))).catch(() => {});
+  } catch (e) {
+    BGM.folderErr = e.code === 'BAD_ACTION' ? 'サーバー（Code.gs）が古いため、曲集を読み込めません。Code.gs を v2.6.0 以降に置き換えて、新バージョンで再デプロイしてください' : e.message;
+    console.warn('BGM folder:', e);
+  }
+  renderBgmFolder(); renderBgmTrip();
+}
+/** 曲の中身を用意して再生用URLを返す（端末内のコピー → なければサーバーから） */
+function bgmFolderUrl(id) {
+  if (BGM.folderUrl[id]) return Promise.resolve(BGM.folderUrl[id]);
+  if (BGM.folderJob[id]) return BGM.folderJob[id];
+  const job = (async () => {
+    const meta = BGM.folder.find(x => x.id === id);
+    let blob = null;
+    try { const c = await bgmCacheDo('readonly', st => st.get(id)); if (c && c.blob && (!meta || c.blob.size === meta.size)) blob = c.blob; } catch (e) {}
+    if (!blob) {
+      const r = await api('getFolderBgm', { fileId: id });
+      const bin = atob(r.data), u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      blob = new Blob([u8], { type: r.mimeType || 'audio/mpeg' });
+      bgmCacheDo('readwrite', st => st.put({ id, blob })).catch(() => {}); // 空き容量がなければ毎回読み込むだけ
+    }
+    return (BGM.folderUrl[id] = URL.createObjectURL(blob));
+  })();
+  BGM.folderJob[id] = job;
+  const done = () => { delete BGM.folderJob[id]; };
+  job.then(done, done);
+  return job;
+}
+/** 選んでいる曲を先に読み込んでおく（▶を押したときにすぐ鳴るように） */
+function bgmFolderWarm() {
+  const r = bgmResolve();
+  if (r.folder && PB.on) bgmFolderUrl(r.folder).catch(() => {});
+}
+/** 読み込みを待ってから鳴らす。スマホで止められないよう、押した瞬間に無音を鳴らしておく */
+function bgmFolderAudio(id) {
+  const a = new Audio(SILENT_WAV); a.loop = true;
+  a.play().catch(() => {});
+  return a;
+}
+async function bgmFolderPlay(r) {
+  const a = bgmFolderAudio(r.folder);
+  a.volume = Math.min(1, bgmVol());
+  BGM.audio = a; BGM.audioId = r.id;
+  const t = setTimeout(() => toast('曲を読み込んでいます…（初回だけ少し時間がかかります）'), 400);
+  try {
+    const url = await bgmFolderUrl(r.folder);
+    if (BGM.audio !== a) return;
+    a.src = url;
+    if (BGM.playing) a.play().catch(e => { if (e.name !== 'AbortError') toast('もう一度 ▶ を押すと曲が流れます'); });
+  } catch (e) {
+    if (BGM.audio !== a) return;
+    a.pause(); BGM.audio = null; BGM.audioId = '';
+    toast('曲を読み込めませんでした：' + e.message, 'err');
+  } finally { clearTimeout(t); }
+}
+function renderBgmFolder() {
+  const box = $('#bgmFolder');
+  if (!box) return;
+  const cur = bgmMode();
+  if (!BGM.folder.length) { box.innerHTML = `<p class="muted text-sm">${esc(BGM.folderErr || '曲の一覧を読み込んでいます…')}</p>`; return; }
+  const top = box.scrollTop;
+  box.innerHTML = BGM.folder.map(x => `<div class="bgm-row ${cur === 'fd:' + x.id ? 'on' : ''}">
+      <button class="ib" data-act="bgmFdPreview" data-id="${esc(x.id)}" aria-label="${esc(x.name)}を試聴">${BGM.previewId === 'fd:' + x.id ? '■' : '▶'}</button>
+      <span class="text-sm" style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(x.name)}</span>
+      <span class="sz num hide-sm">${fmtMB(x.size)}</span>
+      <button class="btn btn-ghost btn-sm" data-act="bgmFdUse" data-id="${esc(x.id)}">${cur === 'fd:' + x.id ? '使用中' : '使う'}</button>
+    </div>`).join('');
+  box.scrollTop = top;
+}
+Object.assign(ACT_EXTRA, {
+  bgmFdPreview: async el => {
+    const id = el.dataset.id, was = BGM.previewId === 'fd:' + id;
+    bgmStopPreview();
+    if (was) { renderBgmFolder(); return; }
+    const a = bgmFolderAudio(id);
+    a.volume = Math.min(1, Math.max(0.15, bgmVol()));
+    BGM.preview = a; BGM.previewId = 'fd:' + id;
+    renderBgmFolder(); renderBgmList();
+    const t = setTimeout(() => toast('曲を読み込んでいます…（初回だけ少し時間がかかります）'), 400);
+    try {
+      const url = await bgmFolderUrl(id);
+      if (BGM.preview !== a) return;
+      a.loop = false; a.src = url;
+      a.onended = () => { bgmStopPreview(); renderBgmFolder(); };
+      await a.play();
+    } catch (e) {
+      if (BGM.preview !== a) return;
+      bgmStopPreview(); renderBgmFolder();
+      toast('この曲を再生できませんでした：' + e.message, 'err');
+    } finally { clearTimeout(t); }
+  },
+  bgmFdUse: el => { bgmStopPreview(); bgmSelect('fd:' + el.dataset.id); renderBgmFolder(); renderBgmList(); toast('BGMに設定しました'); }
+});
 function bgmFillSelect(want) {
   const sel = $('#pbBgm');
   if (!sel) return;
@@ -963,6 +1095,7 @@ function bgmFillSelect(want) {
   const o = (v, t) => `<option value="${esc(v)}">${esc(t)}</option>`;
   sel.innerHTML = (tb ? o('trip', '📌 ルートの曲：' + tripBgmLabel(tb).slice(0, 14)) : '') + o('off', '🔇 BGMなし')
     + `<optgroup label="おまかせ曲">${o('calm', '🎵 のんびり')}${o('fresh', '🎵 さわやか')}${o('drive', '🎵 ドライブ')}</optgroup>`
+    + (BGM.folder.length ? `<optgroup label="ドライブの曲集">${BGM.folder.map(x => o('fd:' + x.id, '🎶 ' + bgmShort(x.name, 20))).join('')}</optgroup>` : '')
     + (BGM.lib.length ? `<optgroup label="登録した曲">${BGM.lib.map(x => o('song:' + x.id, (x.yt ? '▶ ' : '🎶 ') + (x.name.length > 16 ? x.name.slice(0, 15) + '…' : x.name))).join('')}</optgroup>` : '')
     + o('manage', '＋ 曲を登録・管理…');
   sel.value = [...sel.options].some(op => op.value === cur) && cur !== 'manage' ? cur : 'calm';
@@ -981,6 +1114,7 @@ function bgmInitUi() {
   if (v !== null && v !== '' && isFinite(+v)) vol.value = v;
   bgmFillSelect(ls.get(BGM_KEY) || 'calm');
   bgmLoadLib();
+  if (gasReady()) bgmFolderLoad();
   sel.addEventListener('change', () => {
     if (sel.value === 'manage') { sel.value = BGM.prevSel; openBgmManager(); return; }
     bgmSelect(sel.value);
@@ -992,9 +1126,12 @@ function bgmInitUi() {
 function fmtMB(n) { return n ? (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB' : ''; }
 function openBgmManager() {
   if (PB.playing) pbPause();
-  openModal(`<div class="mhead"><h3>🎶 BGMの曲を登録・管理</h3>${X_BTN}</div>
-    <p class="hint" style="margin-bottom:10px">登録した曲は<b>この端末のブラウザの中</b>に保存されます（サーバーには送りません）。ほかの端末やほかの人には共有されません。ブラウザのデータを消すと曲も消えます。</p>
+  openModal(`<div class="mhead"><h3>🎶 BGMの曲を選ぶ・登録</h3>${X_BTN}</div>
     <div id="bgmTrip"></div>
+    <div class="field"><label>ドライブの曲集</label><div id="bgmFolder" class="bgm-list" style="max-height:34vh;margin-bottom:4px"></div>
+      <p class="hint">曲を初めて流すときに1曲2〜5MBほど通信します。2回目からは端末内のコピーを使います。</p></div>
+    <label class="text-sm" style="font-weight:700">自分で登録した曲</label>
+    <p class="hint" style="margin-bottom:10px">登録した曲は<b>この端末のブラウザの中</b>に保存されます（サーバーには送りません）。ほかの端末やほかの人には共有されません。ブラウザのデータを消すと曲も消えます。</p>
     <div id="bgmList" class="bgm-list"></div>
     <div class="field"><label>端末の音楽ファイルを登録（mp3・m4a・wav など、1曲${BGM_MAX_MB}MBまで・複数可）</label>
       <label class="btn btn-ghost btn-sm" style="cursor:pointer">📁 ファイルを選ぶ<input id="bgmFiles" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac" multiple hidden></label></div>
@@ -1007,6 +1144,8 @@ function openBgmManager() {
     <div class="flex justify-end mt-2"><button class="btn btn-route btn-sm" data-act="closeModal">閉じる</button></div>`);
   renderBgmList();
   renderBgmTrip();
+  renderBgmFolder();
+  if (gasReady()) bgmFolderLoad(); // フォルダに足した曲を反映
   $('#bgmFiles').addEventListener('change', async e => {
     const fs = [...e.target.files]; e.target.value = '';
     await bgmAddFiles(fs);
@@ -1049,17 +1188,20 @@ function renderBgmTrip() {
     return;
   }
   const b = tripBgm(), o = (v, t) => `<option value="${esc(v)}">${esc(t)}</option>`;
+  const picked = $('#bgmTripSel') ? $('#bgmTripSel').value : '';
   box.innerHTML = `<div class="field" style="border:2px solid var(--route);border-radius:12px;padding:10px 12px">
     <label>📌 このルート「${esc(S.trip.title || '')}」のBGM（共有した相手にも同じ曲が流れます）</label>
     <p class="text-sm" style="margin-bottom:6px">いまの設定：<b>${b ? esc(tripBgmLabel(b)) : 'なし（見る人それぞれのBGM設定）'}</b></p>
     <div class="bgm-add"><select id="bgmTripSel" class="inp">
       ${o('', 'なし（見る人それぞれのBGM設定）')}
       <optgroup label="おまかせ曲">${o('preset:calm', 'のんびり')}${o('preset:fresh', 'さわやか')}${o('preset:drive', 'ドライブ')}</optgroup>
+      ${BGM.folder.length ? `<optgroup label="ドライブの曲集">${BGM.folder.map(x => o('folder:' + x.id, '🎶 ' + x.name)).join('')}</optgroup>` : ''}
       ${BGM.lib.length ? `<optgroup label="登録した曲">${BGM.lib.map(x => o('lib:' + x.id, (x.yt ? '▶ ' : x.blob ? '🎶 ' : '🌐 ') + x.name + (x.blob ? '（ドライブに保存）' : ''))).join('')}</optgroup>` : ''}
       ${o('upload', '📁 端末の音楽ファイルをドライブに保存して設定…')}
     </select><button type="button" class="btn btn-route btn-sm" data-act="bgmTripSet">設定する</button></div>
     <input id="bgmTripFile" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac" hidden>
     <p class="hint">端末の曲はGoogleドライブに保存されます（1曲${20}MBまで）。YouTubeの曲は、見る人の画面にも小さなプレーヤーが出ます。</p></div>`;
+  if (picked && [...$('#bgmTripSel').options].some(op => op.value === picked)) $('#bgmTripSel').value = picked;
   $('#bgmTripFile').addEventListener('change', e => { const f = e.target.files[0]; e.target.value = ''; if (f) bgmTripUpload(f, f.name.replace(/\.[^.]+$/, '')); });
 }
 async function bgmTripSave(bgm) {
@@ -1093,6 +1235,7 @@ Object.assign(ACT_EXTRA, {
       if (v === 'upload') { $('#bgmTripFile').click(); return; }
       if (!v) { await bgmTripSave(null); return; }
       if (v.startsWith('preset:')) { await bgmTripSave({ type: 'preset', v: v.slice(7) }); return; }
+      if (v.startsWith('folder:')) { const f = BGM.folder.find(x => 'folder:' + x.id === v); if (f) await bgmTripSave({ type: 'folder', fileId: f.id, name: f.name }); return; }
       const rec = BGM.lib.find(x => 'lib:' + x.id === v);
       if (!rec) return;
       if (rec.yt) await bgmTripSave({ type: 'yt', v: rec.yt.v, list: rec.yt.list, url: rec.url, name: rec.name });
@@ -1299,10 +1442,12 @@ function tripBgmLabel(b) {
   if (b.type === 'preset') return ({ calm: 'のんびり', fresh: 'さわやか', drive: 'ドライブ' })[b.v] || 'おまかせ曲';
   return (b.type === 'yt' ? '▶ ' : '') + (b.name || '曲');
 }
+const bgmFolderRes = id => ({ kind: 'audio', id: 'fd:' + id, url: BGM.folderUrl[id] || '', folder: id });
 /** 今選んでいるBGMの中身 */
 function bgmResolve() {
   const mode = bgmMode();
   if (BGM_SONGS[mode]) return { kind: 'preset', v: mode };
+  if (mode.startsWith('fd:')) return bgmFolderRes(mode.slice(3));
   if (mode.startsWith('song:')) {
     const id = mode.slice(5), rec = BGM.lib.find(x => x.id === id);
     if (!rec) return { kind: 'off' };
@@ -1313,6 +1458,7 @@ function bgmResolve() {
     if (!b) return { kind: 'off' };
     if (b.type === 'preset') return { kind: 'preset', v: b.v };
     if (b.type === 'yt') return { kind: 'yt', rec: { id: 'trip_' + tid + '_' + (b.v || b.list), name: b.name, yt: { v: b.v, list: b.list }, autoName: false } };
+    if (b.type === 'folder') return bgmFolderRes(b.fileId);
     if (b.type === 'url') return { kind: 'audio', id: 'turl:' + b.url, url: b.url };
     if (b.type === 'drive') return { kind: 'audio', id: 'drv:' + b.fileId, url: BGM.driveBlob[b.fileId] || driveAudioUrl(b.fileId), drive: b.fileId };
   }
@@ -1323,6 +1469,7 @@ function bgmTripAuto() {
   const b = tripBgm(), id = S.trip ? S.trip.tripId : '';
   if (b && BGM.autoTrip !== id) { BGM.autoTrip = id; bgmFillSelect('trip'); bgmRestart(); }
   else { bgmFillSelect(); ytSyncBox(); }
+  bgmFolderWarm();
 }
 /** ドライブの曲を直接読めなかったとき：サーバー経由で読み込む */
 async function bgmDriveFallback(fileId, audio) {
@@ -1355,7 +1502,8 @@ function bgmStart() {
     return;
   }
   if (r.kind === 'audio') {
-    if (!r.url) { toast('登録した曲が見つかりません'); return; }
+    if (r.folder && !r.url && BGM.audioId !== r.id) { if (BGM.audio) BGM.audio.pause(); bgmFolderPlay(r); return; }
+    if (!r.url && !r.folder) { toast('登録した曲が見つかりません'); return; }
     if (BGM.audioId !== r.id || !BGM.audio) {
       if (BGM.audio) BGM.audio.pause();
       const a = new Audio(r.url); a.loop = true; BGM.audio = a; BGM.audioId = r.id;
@@ -1363,6 +1511,7 @@ function bgmStart() {
     }
     BGM.audio.volume = Math.min(1, bgmVol());
     BGM.audio.play().catch(err => {
+      if (err && err.name === 'AbortError') return; // 読み込み完了や一時停止で中断されただけ
       if (r.drive && !BGM.driveBlob[r.drive]) return; // 読み込み失敗時は error イベント側で読み直す
       if (err && err.name === 'NotAllowedError') toast('もう一度 ▶ を押すと曲が流れます');
       else toast('BGMを再生できませんでした（ファイルやURLを確認してください）', 'err');
@@ -1405,7 +1554,7 @@ function bgmRestart() {
   if (!(r && r.yt)) ytPause();
   ytSyncBox();
   clearInterval(BGM.timer); BGM.timer = 0; BGM.song = null;
-  if (PB.playing) bgmStart(); else BGM.playing = false;
+  if (PB.playing) bgmStart(); else { BGM.playing = false; bgmFolderWarm(); }
 }
 function bgmSchedule() {
   const ctx = BGM.ctx, song = BGM.song;
@@ -3601,7 +3750,7 @@ function openHelp() {
       <li>スポットの「編集」で名前・日時・メモ・写真を直せます。</li></ul>`)}
     ${sec('再生・地図に重ねて表示', `<ul>
       <li><b>ルートを再生</b>でルートを走るアニメーションを表示します。写真のある地点で止まって写真を見せます。</li>
-      <li>再生バーの<b>🎵 BGM</b>で、再生中に流す音楽（のんびり／さわやか／ドライブ）を選べます。「＋ 曲を登録・管理…」から、端末の音楽ファイルやYouTube・YouTubeミュージックの曲や再生リストのURL、ネット上の音声ファイルのURLを何曲でも登録でき、次回からも選べます（曲はこの端末のブラウザ内に保存され、どこにも送信されません）。</li>
+      <li>再生バーの<b>🎵 BGM</b>で、再生中に流す音楽を選べます。おまかせ曲（のんびり／さわやか／ドライブ）のほか、<b>ドライブの曲集</b>に入っている歌も流せます（初めて流す曲だけ、読み込みに少し時間がかかります）。「＋ 曲を登録・管理…」から、端末の音楽ファイルやYouTube・YouTubeミュージックの曲や再生リストのURL、ネット上の音声ファイルのURLを何曲でも登録でき、次回からも選べます（曲はこの端末のブラウザ内に保存され、どこにも送信されません）。</li>
       <li>自分のルートなら、同じ画面の「<b>📌 このルートのBGM</b>」で曲を設定できます。設定した曲は共有した相手にも流れます（端末の曲はGoogleドライブに保存されます）。</li>
       <li>標高グラフをなぞると、地図上にその地点を表示します。</li>
       <li>一覧のチェックボックスで、複数のルートを地図に重ねて表示できます。</li></ul>`)}
